@@ -44,6 +44,16 @@ Pruebas: `tests/test_grid.py`, `test_results.py`. Captura: `docs/img/edicion.png
 - Tras Guardar, `ConnectionTab.transaction_ended("Commit"|"Rollback")` cambia el aviso "pendiente de Commit".
 - Pruebas: `tests/test_paging.py` (BIG_TABLE de 450 filas en FakeCursor).
 
+## Exportar (asistente)
+- `minisql/export.py` (sin Qt): `FORMATS` (xlsx, csv, json, sql), `ExportOptions`, `render_text` (CSV/JSON/INSERT,
+  también para el portapapeles), `write_xlsx` (el .xlsx armado a mano: zip + XML, tipos de dato, encabezado fijo con
+  filtros; sin dependencias nuevas), `export_to_file`, `select_columns`. CSV con BOM para Excel.
+- `ui/export_wizard.py`: `ExportWizard(ExportSource, carpeta)` con 4 pasos (formato → filas y columnas → opciones →
+  destino) y `plan()` → `ExportPlan`. Filas: `all` (trae las que faltan con `_fetch(None, then=…)`, hasta MAX_ROWS),
+  `loaded`, `filtered`, `selected`.
+- `ResultPanel.export()` (botón "⇩ Exportar" del pie y menú contextual) → `_write_export`; recuerda la carpeta en
+  config.json `export_dir`. Pruebas: `tests/test_export.py`.
+
 ## Mensaje en lugar de la tabla
 - Sentencias sin filas y errores: `ResultPanel.show_message(título, detalle, error)` muestra `ResultMessage` en el `stack` (✔ "3 filas actualizadas" · tiempo · pendiente de Commit, o ✖ el error) y oculta el filtro; `show_result` vuelve a la tabla. El texto sale de `sql.text.result_message`. Pruebas: `tests/test_result_message.py`.
 

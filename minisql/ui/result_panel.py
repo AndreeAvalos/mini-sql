@@ -2,12 +2,15 @@
 
 Los cambios se guardan por ROWID en la sesión principal y quedan pendientes de Commit, como cualquier DML.
 """
+import datetime
 import threading
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -22,11 +25,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import MAX_ROWS, PAGE_ROWS
+from ..config import MAX_ROWS, PAGE_ROWS, load_settings, save_settings
 from ..db.catalog import resolve_object
 from ..db.grid import fetch_columns_info, fetch_key_columns, preview_sql
+from ..export import export_to_file, render_text, select_columns
 from ..sql.editable import editable_target
 from .busy_overlay import BusyOverlay
+from .export_wizard import ExportSource, ExportWizard
 from .results import EditableResultModel, ResultModel, ResultView
 from .save_preview import SavePreviewDialog
 from .skeleton import SkeletonOverlay
@@ -87,6 +92,7 @@ class ResultPanel(QWidget):
         self.fetching = False
         self.saved_uncommitted = False # se guardaron cambios de la grilla que esperan Commit/Rollback
         self.shown = False             # ya mostró algo (resultado o mensaje): ocupado lo tapa en vez del skeleton
+        self.last_sql = None           # la consulta de los resultados (para nombrar lo exportado)
         conn_tab.transaction_ended.connect(self._transaction_ended)
 
         self.view = ResultView()
@@ -154,6 +160,10 @@ class ResultPanel(QWidget):
         for w in self.paging:
             footer.addWidget(w)
         footer.addStretch(1)
+        self.export_btn = _button("⇩ Exportar", "Exportar los resultados a Excel, CSV, JSON o INSERT (asistente)",
+                                  self.export)
+        self.export_btn.hide()                             # aparece con un resultado que tenga columnas
+        footer.addWidget(self.export_btn)
         layout.addLayout(footer)
         self.skeleton = SkeletonOverlay(self.stack, "table")   # la primera vez: la forma de la tabla que viene
         self.overlay = BusyOverlay(self)                   # "Ejecutando…" encima, bloquea lo anterior
@@ -244,6 +254,7 @@ class ResultPanel(QWidget):
     def show_result(self, res, sql=None):
         """Muestra el resultado de una consulta. Si trae ROWID y es de una sola tabla, se puede editar."""
         self.shown = True
+        self.last_sql = sql
         self.stack.setCurrentWidget(self.view)
         self._show_filter(True)
         headers, rows = res["headers"], res["rows"]
@@ -378,8 +389,8 @@ class ResultPanel(QWidget):
         if self.has_more() and not self.fetching and not self.busy:
             self._fetch(None)
 
-    def _fetch(self, n):
-        """Trae n filas más (o todas las que faltan, hasta MAX_ROWS) en un hilo."""
+    def _fetch(self, n, then=None):
+        """Trae n filas más (o todas las que faltan, hasta MAX_ROWS) en un hilo. then(): al terminar bien."""
         stream, model = self.stream, self.model
         limit = MAX_ROWS - len(model.all_rows)
         self.fetching = True
@@ -399,6 +410,8 @@ class ResultPanel(QWidget):
             if not stream.done and len(model.all_rows) >= MAX_ROWS:
                 self._set_state(f"Se cargó el máximo de {MAX_ROWS:,} filas".replace(",", "."), MUTED_COLOR)
             self._update_count()
+            if then is not None:
+                then()
 
         def failed(msg):
             if self.model is not model:
@@ -552,10 +565,75 @@ class ResultPanel(QWidget):
             b.setEnabled(editable)
         self.save_btn.setEnabled(bool(changes))
         self.cancel_btn.setEnabled(bool(changes))
+        exportable = self._exportable()
+        self.export_btn.setVisible(exportable)
+        self.export_btn.setEnabled(exportable and not self.busy and not self.fetching)
+
+    # --- exportar (asistente)
+    def _exportable(self):
+        model = self.model
+        return model is not None and bool(model.headers) and self.stack.currentWidget() is self.view
+
+    def _export_source(self):
+        model = self.model
+        target, _reason = editable_target(self.last_sql) if self.last_sql else (None, None)
+        table = target.table if target is not None else "TABLA"
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+        return ExportSource(headers=list(model.headers), loaded=len(model.all_rows), filtered=len(model.filtered),
+                            selected=len(self._selected_rows()), has_more=self.has_more(),
+                            name=f"{table.lower() if target is not None else 'resultados'}_{stamp}", table=table)
+
+    def export(self):
+        """Abre el asistente y exporta lo elegido. "Toda la consulta" trae antes las filas que faltan."""
+        if not self._exportable() or self.busy:
+            return
+        selected = [self.model.rows[r] for r in self._selected_rows()]
+        settings = load_settings()
+        folder = settings.get("export_dir") or str(Path.home() / "Documents"
+                                                   if (Path.home() / "Documents").is_dir() else Path.home())
+        wizard = ExportWizard(self._export_source(), folder, self)
+        if wizard.exec() != QDialog.Accepted:
+            return
+        plan = wizard.plan()
+        model = self.model
+        if plan.scope == "all" and self.has_more():
+            self._fetch(None, then=lambda: self._write_export(plan, model, selected))
+        else:
+            self._write_export(plan, model, selected)
+
+    def _write_export(self, plan, model, selected):
+        if self.model is not model:
+            return                                       # llegó otro resultado mientras se traían las filas
+        rows = {"all": model.all_rows, "loaded": model.all_rows, "filtered": model.filtered,
+                "selected": selected}[plan.scope]
+        headers, rows = select_columns(list(model.headers), rows, plan.columns)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if plan.to_clipboard:
+                QApplication.clipboard().setText(render_text(headers, rows, plan.options))
+                where = "al portapapeles"
+            else:
+                export_to_file(plan.path, headers, rows, plan.options)
+                where = f"a {Path(plan.path).name}"
+        except (OSError, ValueError) as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "No se pudo exportar", str(e))
+            return
+        QApplication.restoreOverrideCursor()
+        n = f"{len(rows):,}".replace(",", ".")
+        self._set_state(f"⇩ {n} fila(s) exportadas {where}", OK_COLOR, plan.path or None)
+        if not plan.to_clipboard:
+            settings = load_settings()
+            settings["export_dir"] = str(Path(plan.path).parent)
+            save_settings(settings)
+            if plan.open_after:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(plan.path))
 
     def _menu(self, pos):
         menu = QMenu(self)
         menu.addAction("Copiar  (Ctrl+C)", self.view.copy_selection)
+        if self._exportable() and not self.busy:
+            menu.addAction("Exportar…", self.export)
         if self._editable_model():
             menu.addSeparator()
             menu.addAction("Establecer NULL", self.set_null)
